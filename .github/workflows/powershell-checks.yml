@@ -20,3 +20,6 @@ jobs:
       - name: Parse and test pure functions (no system provisioning)
         shell: ${{ matrix.shell }}
         run: .\tests\Test-PowerShellContracts.ps1
+      - name: Check local README documentation links
+        shell: ${{ matrix.shell }}
+        run: .\tests\Test-DocumentationLinks.ps1
