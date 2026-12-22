@@ -668,6 +668,8 @@ v0.2.0 : IoTEnterpriseS
 v0.1.0 : EnterpriseS
 ```
 
+預設檢查 IoTEnterpriseS；舊版 v0.1.0 請附加 `-ExpectedEdition EnterpriseS`。可選 `-ExpectedUBR 7725` 核對原始建置修訂號，或 `-RequireActivated` 要求啟用狀態為 LICENSED。啟用查詢與版本檢查分開，預設不要求啟用。Exit codes：0 = 組態符合，1 = 組態或明確要求的啟用條件不符，2 = 查詢錯誤。
+
 ---
 
 # 🔍 Verification / 驗證
