@@ -7,21 +7,34 @@
 
 .DESCRIPTION
     Provisioning utility for:
+
     Windows-10-IoT-Enterprise-LTSC-2021-22H2-zh-TW-Custom
 
     Reference configuration:
-      - Windows 10 x64
+
+      Windows 10
+      Version 22H2
+      Build family 19045
+      Reference build 19045.7725
+      Architecture x64
+      Language zh-TW
+
+    The script provisions:
+
       - 18 framework / architecture combinations
       - 14 main Microsoft Inbox Apps
 
-    The script:
-      - DOES NOT remove existing Appx packages
-      - DOES NOT remove existing frameworks
-      - provisions frameworks first
-      - provisions main apps second
-      - uses Microsoft Offline License XML files for main apps
-      - creates a transcript log
-      - stops when required source files are missing or ambiguous
+    Safety design:
+
+      - Full preflight validation before any package is added
+      - Does NOT remove existing Appx packages
+      - Does NOT remove existing frameworks
+      - Does NOT downgrade existing provisioned packages
+      - Existing provisioned packages are skipped
+      - Missing or ambiguous source packages stop execution
+      - Missing or ambiguous license files stop execution
+      - Final Installed-vs-Provisioned Appx state is verified
+      - Preflight is the default; provisioning requires -Apply and -AcknowledgeReferenceImage.
 
 .PARAMETER SourceRoot
     Root of the mounted Microsoft Inbox Apps media.
@@ -36,44 +49,95 @@
 
         G:\
 
-    If omitted, the script attempts to detect exactly one mounted drive
-    containing both folders.
+    If omitted, the script searches mounted file-system drives and
+    requires exactly one drive containing both folders.
 
 .PARAMETER LogPath
-    Optional custom transcript path.
+    Optional transcript log path.
+
+    It is recommended to store the log outside the reference Windows
+    partition so that the log is not captured into the final WIM.
+
+    Example:
+
+        D:\Logs\InboxApps_Provision.log
+
+    If omitted, a temporary log is created under the current user's
+    TEMP directory.
+
+.PARAMETER PreflightOnly
+    Performs all source, package, license, architecture, and build
+    checks without modifying the Windows image. This is the default.
+
+.PARAMETER Apply
+    Allow provisioning after successful preflight.
+.PARAMETER AcknowledgeReferenceImage
+    Confirm that the running OS is the intended reference VM. Required with -Apply.
+.PARAMETER AllowUnsupportedBuild
+    Permit preflight diagnostics on another build only. Never permits provisioning.
 
 .EXAMPLE
-    .\Provision-InboxApps.ps1 -SourceRoot "G:\"
+    .\Provision-InboxApps.ps1 -SourceRoot "G:\" -PreflightOnly
 
 .EXAMPLE
-    .\Provision-InboxApps.ps1
+    .\Provision-InboxApps.ps1 `
+        -SourceRoot "G:\" `
+        -Apply -AcknowledgeReferenceImage `
+        -LogPath "D:\Logs\InboxApps_Provision.log"
 
 .NOTES
-    This script modifies the running Windows installation.
+    Only -Apply -AcknowledgeReferenceImage permits package changes.
+    Preflight checks source filenames and license XML structure, not licensing rights or payload authenticity.
+    An explicitly requested log may create files; no default preflight transcript.
 
-    Use it on the intended reference image, preferably in Audit Mode.
+    The Microsoft Store and other Inbox Apps provisioned by this
+    script are custom components of this project. They do not
+    represent the default App configuration of an official
+    Windows 10 IoT Enterprise LTSC 2021 installation.
 
-    This repository does not distribute Microsoft Inbox App packages
-    or Microsoft license files.
+    The project's 22H2 / Build 19045 configuration is a custom
+    LTSC-2021-based image and is not an official Microsoft
+    LTSC 22H2 release.
+
+    This repository does not redistribute Microsoft Inbox App
+    packages or Microsoft license files.
 #>
 
 [CmdletBinding()]
 param (
+
     [Parameter(Mandatory = $false)]
     [string]$SourceRoot,
 
     [Parameter(Mandatory = $false)]
-    [string]$LogPath
+    [string]$LogPath,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$PreflightOnly,
+
+    [switch]$Apply,
+    [switch]$AcknowledgeReferenceImage,
+    [Parameter(Mandatory = $false)]
+    [switch]$AllowUnsupportedBuild
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 
+
 # ============================================================
-# 1. General helpers
+# 1. Helper functions
 # ============================================================
 
+function Assert-ProvisionRequest {
+    param([bool]$Apply, [bool]$Acknowledge, [bool]$PreflightOnly, [bool]$AllowUnsupportedBuild)
+    if ($Apply -and $PreflightOnly) { throw 'Apply and PreflightOnly are mutually exclusive.' }
+    if ($Apply -and -not $Acknowledge) { throw 'Apply requires AcknowledgeReferenceImage.' }
+    if ($Apply -and $AllowUnsupportedBuild) { throw 'Unsupported build override is diagnostic only.' }
+}
+
 function Write-Section {
+
     param (
         [Parameter(Mandatory = $true)]
         [string]$Title
@@ -86,7 +150,9 @@ function Write-Section {
     Write-Host ""
 }
 
-function Normalize-Architecture {
+
+function Convert-AppxArchitecture {
+
     param (
         $Architecture
     )
@@ -98,6 +164,7 @@ function Normalize-Architecture {
     $Text = $Architecture.ToString().ToLowerInvariant()
 
     switch -Regex ($Text) {
+
         "^(9|x64|amd64)$" {
             return "x64"
         }
@@ -120,14 +187,21 @@ function Normalize-Architecture {
     }
 }
 
-function Get-ProvisionedPackages {
+
+function Get-CurrentProvisionedPackages {
+
     return @(
-        Get-AppxProvisionedPackage -Online
+        Get-AppxProvisionedPackage `
+            -Online `
+            -ErrorAction Stop
     )
 }
 
+
 function Get-ProvisionedMatch {
+
     param (
+
         [Parameter(Mandatory = $true)]
         [string]$DisplayName,
 
@@ -135,7 +209,7 @@ function Get-ProvisionedMatch {
         [string]$Architecture
     )
 
-    $Packages = Get-ProvisionedPackages
+    $Packages = Get-CurrentProvisionedPackages
 
     if ([string]::IsNullOrWhiteSpace($Architecture)) {
 
@@ -152,26 +226,34 @@ function Get-ProvisionedMatch {
         Where-Object {
 
             $_.DisplayName -eq $DisplayName -and
-            (Normalize-Architecture $_.Architecture) -eq $Architecture
+            (Convert-AppxArchitecture $_.Architecture) -eq $Architecture
         }
     )
 }
 
-# ============================================================
-# 2. Locate source media
-# ============================================================
 
-function Find-InboxAppsSource {
+function Resolve-InboxAppsSource {
 
-    if (-not [string]::IsNullOrWhiteSpace($SourceRoot)) {
+    param (
+        [string]$RequestedRoot
+    )
 
-        $ResolvedRoot = $SourceRoot.TrimEnd("\")
+    if (-not [string]::IsNullOrWhiteSpace($RequestedRoot)) {
 
-        if (-not (Test-Path "$ResolvedRoot\amd64fre")) {
+        if (-not (Test-Path -LiteralPath $RequestedRoot)) {
+            throw "SourceRoot does not exist: $RequestedRoot"
+        }
+
+        $ResolvedRoot = (Resolve-Path -LiteralPath $RequestedRoot).Path
+
+        $AMD64Path = Join-Path $ResolvedRoot "amd64fre"
+        $X86Path   = Join-Path $ResolvedRoot "x86fre"
+
+        if (-not (Test-Path -LiteralPath $AMD64Path)) {
             throw "amd64fre was not found under: $ResolvedRoot"
         }
 
-        if (-not (Test-Path "$ResolvedRoot\x86fre")) {
+        if (-not (Test-Path -LiteralPath $X86Path)) {
             throw "x86fre was not found under: $ResolvedRoot"
         }
 
@@ -192,14 +274,14 @@ function Find-InboxAppsSource {
             $X86Path   = Join-Path $Drive.Root "x86fre"
 
             if (
-                (Test-Path $AMD64Path) -and
-                (Test-Path $X86Path)
+                (Test-Path -LiteralPath $AMD64Path) -and
+                (Test-Path -LiteralPath $X86Path)
             ) {
-                $Candidates += $Drive.Root.TrimEnd("\")
+                $Candidates += $Drive.Root
             }
         }
         catch {
-            # Ignore inaccessible drives.
+            # Ignore inaccessible drives during automatic detection.
         }
     }
 
@@ -221,27 +303,29 @@ Specify the source explicitly, for example:
 
     if ($Candidates.Count -gt 1) {
 
-        $List = $Candidates -join ", "
+        $CandidateText = $Candidates -join ", "
 
         throw @"
 Multiple possible Inbox Apps sources were detected:
 
-    $List
+    $CandidateText
 
-Specify the correct source explicitly with -SourceRoot.
+The script will not guess which source should be used.
+
+Specify the correct source explicitly:
+
+    .\Provision-InboxApps.ps1 -SourceRoot "G:\"
 "@
     }
 
     return $Candidates[0]
 }
 
-# ============================================================
-# 3. Strict package-file discovery
-# ============================================================
 
-function Find-PackageFile {
+function Find-SinglePackageFile {
 
     param (
+
         [Parameter(Mandatory = $true)]
         [string]$Folder,
 
@@ -259,9 +343,9 @@ function Find-PackageFile {
         ".msixbundle"
     )
 
-    $Files = @(
+    $Matches = @(
         Get-ChildItem `
-            -Path $Folder `
+            -LiteralPath $Folder `
             -File `
             -Recurse `
             -ErrorAction Stop |
@@ -286,54 +370,73 @@ function Find-PackageFile {
         }
     )
 
-    if ($Files.Count -eq 0) {
+    if ($Matches.Count -eq 0) {
 
         throw @"
 Required package was not found.
 
 Folder:
-$Folder
+    $Folder
 
-Match:
-$IncludeRegex
+Pattern:
+    $IncludeRegex
 "@
     }
 
-    if ($Files.Count -gt 1) {
+    if ($Matches.Count -eq 1) {
+        return $Matches[0].FullName
+    }
 
-        $FoundFiles = (
-            $Files |
-            ForEach-Object { $_.FullName }
-        ) -join "`r`n"
+    # Prefer one bundle if both bundle and individual packages exist.
+    $Bundles = @(
+        $Matches |
+        Where-Object {
+            $_.Extension.ToLowerInvariant() -in @(
+                ".appxbundle",
+                ".msixbundle"
+            )
+        }
+    )
 
-        throw @"
+    if ($Bundles.Count -eq 1) {
+        return $Bundles[0].FullName
+    }
+
+    $MatchText = (
+        $Matches |
+        ForEach-Object {
+            $_.FullName
+        }
+    ) -join "`r`n"
+
+    throw @"
 More than one matching package was found.
 
 The script will not guess which package should be used.
 
 Matches:
-$FoundFiles
-"@
-    }
 
-    return $Files[0].FullName
+$MatchText
+"@
 }
 
-function Find-LicenseFile {
+
+function Find-SingleLicenseFile {
 
     param (
+
         [Parameter(Mandatory = $true)]
         [string]$Folder,
 
         [Parameter(Mandatory = $true)]
-        [string]$PackageName
+        [string]$DisplayName
     )
 
-    $EscapedName = [regex]::Escape($PackageName)
+    $EscapedName = [regex]::Escape($DisplayName)
 
     $Candidates = @(
         Get-ChildItem `
-            -Path $Folder `
+            -LiteralPath $Folder `
             -File `
             -Recurse `
             -Filter "*.xml" `
@@ -346,12 +449,13 @@ function Find-LicenseFile {
     if ($Candidates.Count -eq 0) {
 
         throw @"
-No license XML was found for:
+No Microsoft Offline License XML was found for:
 
-$PackageName
+    $DisplayName
 
 Search folder:
-$Folder
+
+    $Folder
 "@
     }
 
@@ -359,7 +463,7 @@ $Folder
         return $Candidates[0].FullName
     }
 
-    # Prefer an XML file explicitly containing License/Licence.
+    # Prefer an XML explicitly containing "license" or "licence".
     $Preferred = @(
         $Candidates |
         Where-Object {
@@ -371,25 +475,53 @@ $Folder
         return $Preferred[0].FullName
     }
 
-    $FoundFiles = (
+    $CandidateText = (
         $Candidates |
-        ForEach-Object { $_.FullName }
+        ForEach-Object {
+            $_.FullName
+        }
     ) -join "`r`n"
 
     throw @"
 More than one possible license XML was found for:
 
-$PackageName
+    $DisplayName
 
 The script will not guess which license should be used.
 
 Matches:
-$FoundFiles
+
+$CandidateText
 "@
 }
 
+
+function Ensure-LogDirectory {
+
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    $Parent = Split-Path -Parent $Path
+
+    if ([string]::IsNullOrWhiteSpace($Parent)) {
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $Parent)) {
+
+        New-Item `
+            -ItemType Directory `
+            -Path $Parent `
+            -Force |
+        Out-Null
+    }
+}
+
+
 # ============================================================
-# 4. Framework definition
+# 2. Framework definitions
 # ============================================================
 
 $FrameworkDefinitions = @(
@@ -575,8 +707,9 @@ $FrameworkDefinitions = @(
     }
 )
 
+
 # ============================================================
-# 5. Main App definition
+# 3. Main App definitions
 # ============================================================
 
 $AppDefinitions = @(
@@ -584,279 +717,208 @@ $AppDefinitions = @(
     [PSCustomObject]@{
         DisplayName     = "Microsoft.WindowsStore"
         ExpectedVersion = "11910.1002.513.0"
+        PackageRegex    = "(?i)^Microsoft\.WindowsStore_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.StorePurchaseApp"
         ExpectedVersion = "11811.1001.1813.0"
+        PackageRegex    = "(?i)^Microsoft\.StorePurchaseApp_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.DesktopAppInstaller"
         ExpectedVersion = "2019.125.2243.0"
+        PackageRegex    = "(?i)^Microsoft\.DesktopAppInstaller_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.WindowsCalculator"
         ExpectedVersion = "2020.1906.55.0"
+        PackageRegex    = "(?i)^Microsoft\.WindowsCalculator_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.ScreenSketch"
         ExpectedVersion = "2019.904.1644.0"
+        PackageRegex    = "(?i)^Microsoft\.ScreenSketch_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.WindowsCamera"
         ExpectedVersion = "2018.826.98.0"
+        PackageRegex    = "(?i)^Microsoft\.WindowsCamera_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.Windows.Photos"
         ExpectedVersion = "2019.19071.12548.0"
+        PackageRegex    = "(?i)^Microsoft\.Windows\.Photos_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.ZuneMusic"
         ExpectedVersion = "2019.19071.19011.0"
+        PackageRegex    = "(?i)^Microsoft\.ZuneMusic_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.AV1VideoExtension"
         ExpectedVersion = "1.1.30781.0"
+        PackageRegex    = "(?i)^Microsoft\.AV1VideoExtension_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.VP9VideoExtensions"
         ExpectedVersion = "1.0.22681.0"
+        PackageRegex    = "(?i)^Microsoft\.VP9VideoExtensions_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.HEIFImageExtension"
         ExpectedVersion = "1.0.22742.0"
+        PackageRegex    = "(?i)^Microsoft\.HEIFImageExtension_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.WebpImageExtension"
         ExpectedVersion = "1.0.22753.0"
+        PackageRegex    = "(?i)^Microsoft\.WebpImageExtension_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.WebMediaExtensions"
         ExpectedVersion = "1.0.20875.0"
+        PackageRegex    = "(?i)^Microsoft\.WebMediaExtensions_.*"
     },
 
     [PSCustomObject]@{
         DisplayName     = "Microsoft.MPEG2VideoExtension"
         ExpectedVersion = "1.0.22661.0"
+        PackageRegex    = "(?i)^Microsoft\.MPEG2VideoExtension_.*"
     }
 )
 
-# ============================================================
-# 6. Provisioning functions
-# ============================================================
-
-function Install-FrameworkPackage {
-
-    param (
-        [Parameter(Mandatory = $true)]
-        $Definition,
-
-        [Parameter(Mandatory = $true)]
-        [string]$AMD64Folder,
-
-        [Parameter(Mandatory = $true)]
-        [string]$X86Folder
-    )
-
-    $Existing = @(
-        Get-ProvisionedMatch `
-            -DisplayName $Definition.DisplayName `
-            -Architecture $Definition.Architecture
-    )
-
-    if ($Existing.Count -gt 0) {
-
-        $Versions = (
-            $Existing |
-            ForEach-Object {
-                $_.Version.ToString()
-            } |
-            Sort-Object -Unique
-        ) -join ", "
-
-        Write-Host "[SKIP] $($Definition.DisplayName) [$($Definition.Architecture)]"
-        Write-Host "       Already provisioned: $Versions"
-
-        return "Skipped"
-    }
-
-    if ($Definition.Folder -eq "amd64fre") {
-        $SearchFolder = $AMD64Folder
-    }
-    elseif ($Definition.Folder -eq "x86fre") {
-        $SearchFolder = $X86Folder
-    }
-    else {
-        throw "Unknown framework source folder: $($Definition.Folder)"
-    }
-
-    $PackagePath = Find-PackageFile `
-        -Folder $SearchFolder `
-        -IncludeRegex $Definition.IncludeRegex `
-        -ExcludeRegex $Definition.ExcludeRegex
-
-    Write-Host "[ADD ] $($Definition.DisplayName) [$($Definition.Architecture)]"
-    Write-Host "       $PackagePath"
-
-    Add-AppxProvisionedPackage `
-        -Online `
-        -PackagePath $PackagePath `
-        -SkipLicense `
-        -ErrorAction Stop |
-        Out-Null
-
-    $Verify = @(
-        Get-ProvisionedMatch `
-            -DisplayName $Definition.DisplayName `
-            -Architecture $Definition.Architecture
-    )
-
-    if ($Verify.Count -eq 0) {
-        throw "Framework provisioning verification failed: $($Definition.DisplayName)"
-    }
-
-    Write-Host "[ OK ] Provisioned successfully."
-    Write-Host ""
-
-    return "Added"
-}
-
-function Install-MainApp {
-
-    param (
-        [Parameter(Mandatory = $true)]
-        $Definition,
-
-        [Parameter(Mandatory = $true)]
-        [string]$AMD64Folder
-    )
-
-    $Existing = @(
-        Get-ProvisionedMatch `
-            -DisplayName $Definition.DisplayName
-    )
-
-    if ($Existing.Count -gt 0) {
-
-        $Versions = (
-            $Existing |
-            ForEach-Object {
-                $_.Version.ToString()
-            } |
-            Sort-Object -Unique
-        ) -join ", "
-
-        Write-Host "[SKIP] $($Definition.DisplayName)"
-        Write-Host "       Already provisioned: $Versions"
-
-        if ($Versions -notcontains $Definition.ExpectedVersion) {
-
-            Write-Host "       Reference version: $($Definition.ExpectedVersion)"
-            Write-Host "       Existing package is not removed or downgraded."
-        }
-
-        Write-Host ""
-
-        return "Skipped"
-    }
-
-    $EscapedName = [regex]::Escape($Definition.DisplayName)
-
-    $PackagePath = Find-PackageFile `
-        -Folder $AMD64Folder `
-        -IncludeRegex "(?i)^$EscapedName.*"
-
-    $LicensePath = Find-LicenseFile `
-        -Folder $AMD64Folder `
-        -PackageName $Definition.DisplayName
-
-    Write-Host "[ADD ] $($Definition.DisplayName)"
-    Write-Host "       Package : $PackagePath"
-    Write-Host "       License : $LicensePath"
-
-    Add-AppxProvisionedPackage `
-        -Online `
-        -PackagePath $PackagePath `
-        -LicensePath $LicensePath `
-        -ErrorAction Stop |
-        Out-Null
-
-    $Verify = @(
-        Get-ProvisionedMatch `
-            -DisplayName $Definition.DisplayName
-    )
-
-    if ($Verify.Count -eq 0) {
-        throw "Application provisioning verification failed: $($Definition.DisplayName)"
-    }
-
-    $DetectedVersions = (
-        $Verify |
-        ForEach-Object {
-            $_.Version.ToString()
-        } |
-        Sort-Object -Unique
-    )
-
-    Write-Host "[ OK ] Provisioned successfully."
-    Write-Host "       Detected version: $($DetectedVersions -join ', ')"
-
-    if ($Definition.ExpectedVersion -notin $DetectedVersions) {
-
-        Write-Host "[INFO] Version differs from project reference:"
-        Write-Host "       Reference : $($Definition.ExpectedVersion)"
-        Write-Host "       Detected  : $($DetectedVersions -join ', ')"
-    }
-
-    Write-Host ""
-
-    return "Added"
-}
 
 # ============================================================
-# 7. Main execution
+# 4. Main execution
 # ============================================================
 
 $TranscriptStarted = $false
+$ExitCode = 1
 
 try {
 
+    Assert-ProvisionRequest -Apply ([bool]$Apply) -Acknowledge ([bool]$AcknowledgeReferenceImage) -PreflightOnly ([bool]$PreflightOnly) -AllowUnsupportedBuild ([bool]$AllowUnsupportedBuild)
+    $PreflightOnly = -not $Apply
     Write-Section "Microsoft Inbox Apps Provisioning"
 
-    # --------------------------------------------------------
-    # Verify OS architecture
-    # --------------------------------------------------------
-
-    if (-not [Environment]::Is64BitOperatingSystem) {
-        throw "This project provisioning script requires x64 Windows."
+    if ($PreflightOnly) {
+        Write-Host "Mode : PRE-FLIGHT ONLY"
+        Write-Host ""
+        Write-Host "No Appx packages will be installed or modified."
+    }
+    else {
+        Write-Host "Mode : PROVISIONING"
+        Write-Host ""
+        Write-Host "The running Windows reference image may be modified."
     }
 
-    Write-Host "Operating system : x64"
-    Write-Host "PowerShell       : $($PSVersionTable.PSVersion)"
-    Write-Host "User             : $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
     Write-Host ""
 
-    # --------------------------------------------------------
-    # Resolve source
-    # --------------------------------------------------------
 
-    $ResolvedSource = Find-InboxAppsSource
+    # ========================================================
+    # 5. Operating-system validation
+    # ========================================================
 
-    $AMD64Folder = Join-Path $ResolvedSource "amd64fre"
-    $X86Folder   = Join-Path $ResolvedSource "x86fre"
+    Write-Section "Preflight 1 - Operating System"
 
-    Write-Host "Inbox Apps source:"
+    $NativeArchitecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    if ($NativeArchitecture -ne "X64") {
+        throw "This project requires an x64 Windows operating system."
+    }
+
+    $CV = Get-ItemProperty `
+        "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+
+    $CurrentBuild   = [string]$CV.CurrentBuild
+    $EditionID = [string]$CV.EditionID
+    if ($EditionID -notin @("IoTEnterpriseS", "EnterpriseS")) {
+        throw "Unsupported EditionID: $EditionID"
+    }
+    $UBR            = $CV.UBR
+    $DisplayVersion = $CV.DisplayVersion
+
+    if ([string]::IsNullOrWhiteSpace($DisplayVersion)) {
+        $DisplayVersion = $CV.ReleaseId
+    }
+
+    if ($null -ne $UBR) {
+        $FullBuild = "$CurrentBuild.$UBR"
+    }
+    else {
+        $FullBuild = $CurrentBuild
+    }
+
+    Write-Host "Architecture : x64"
+    Write-Host "Version      : $DisplayVersion"
+    Write-Host "Build        : $FullBuild"
+    Write-Host ""
+
+    if ($Apply -and $DisplayVersion -ne "22H2") { throw "Apply requires DisplayVersion 22H2." }
+    if ($CurrentBuild -ne "19045") {
+
+        if ($AllowUnsupportedBuild) {
+
+            Write-Host "[WARNING] Unsupported build override enabled."
+            Write-Host ""
+            Write-Host "Detected build family : $CurrentBuild"
+            Write-Host "Validated project     : 19045"
+            Write-Host ""
+        }
+        else {
+
+            throw @"
+Unsupported Windows build family.
+
+Detected:
+    $CurrentBuild
+
+Validated project build family:
+    19045
+
+This script is intended for the project's
+Windows 10 22H2 / Build 19045 reference image.
+
+For testing only, this check can be overridden with:
+
+    -AllowUnsupportedBuild
+"@
+        }
+    }
+    else {
+
+        Write-Host "[PASS] Windows build family = 19045"
+    }
+
+
+    # ========================================================
+    # 6. Source-media validation
+    # ========================================================
+
+    Write-Section "Preflight 2 - Inbox Apps Source"
+
+    $ResolvedSource =
+        Resolve-InboxAppsSource `
+            -RequestedRoot $SourceRoot
+
+    $AMD64Folder =
+        Join-Path $ResolvedSource "amd64fre"
+
+    $X86Folder =
+        Join-Path $ResolvedSource "x86fre"
+
+    Write-Host "Source root:"
     Write-Host "  $ResolvedSource"
     Write-Host ""
 
@@ -868,324 +930,669 @@ try {
     Write-Host "  $X86Folder"
     Write-Host ""
 
-    if (-not (Test-Path $AMD64Folder)) {
-        throw "amd64fre source directory is missing."
+    Write-Host "[PASS] Required source directories detected."
+
+
+    # ========================================================
+    # 7. Configure transcript
+    # ========================================================
+
+    if (-not $PreflightOnly -and [string]::IsNullOrWhiteSpace($LogPath)) {
+
+        $Timestamp =
+            Get-Date -Format "yyyyMMdd_HHmmss"
+
+        if ($PreflightOnly) {
+            $LogName =
+                "InboxApps_Preflight_$Timestamp.log"
+        }
+        else {
+            $LogName =
+                "InboxApps_Provision_$Timestamp.log"
+        }
+
+        $LogPath =
+            Join-Path $env:TEMP $LogName
+
+        Write-Host ""
+        Write-Host "[INFO] No external LogPath was specified."
+        Write-Host ""
+        Write-Host "Temporary log:"
+        Write-Host "  $LogPath"
+        Write-Host ""
+        Write-Host "For a reference-image build, consider using an"
+        Write-Host "external data drive for the final provisioning log."
     }
 
-    if (-not (Test-Path $X86Folder)) {
-        throw "x86fre source directory is missing."
+    if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+        Ensure-LogDirectory -Path $LogPath
+        Start-Transcript -Path $LogPath -NoClobber | Out-Null
+        $TranscriptStarted = $true
+        Write-Host "Transcript: $LogPath"
     }
 
-    # --------------------------------------------------------
-    # Transcript
-    # --------------------------------------------------------
+    # ========================================================
+    # 8. Load current provisioning state
+    # ========================================================
 
-    if ([string]::IsNullOrWhiteSpace($LogPath)) {
+    Write-Section "Preflight 3 - Current Provisioning State"
 
-        $Timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+    $InitialProvisioned = @(Get-CurrentProvisionedPackages)
 
-        $LogPath = Join-Path `
-            (Get-Location).Path `
-            "InboxApps_Provision_$Timestamp.log"
-    }
-
-    Start-Transcript `
-        -Path $LogPath `
-        -Force |
-        Out-Null
-
-    $TranscriptStarted = $true
-
-    Write-Host "Log:"
-    Write-Host "  $LogPath"
+    Write-Host "Current provisioned packages:"
+    Write-Host "  $($InitialProvisioned.Count)"
     Write-Host ""
 
-    Write-Host "IMPORTANT:"
-    Write-Host "  Existing Appx packages are NOT removed."
-    Write-Host "  Existing frameworks are NOT removed."
-    Write-Host "  Existing provisioned packages are skipped."
-    Write-Host ""
-
-    # --------------------------------------------------------
-    # Counters
-    # --------------------------------------------------------
-
-    $FrameworkAdded   = 0
-    $FrameworkSkipped = 0
-
-    $AppAdded         = 0
-    $AppSkipped       = 0
 
     # ========================================================
-    # 8. Provision frameworks
+    # 9. Resolve ALL framework source packages
+    #    BEFORE making any system changes
     # ========================================================
 
-    Write-Section "Step 1 - Frameworks / Dependencies"
+    Write-Section "Preflight 4 - Framework Source Packages"
 
-    foreach ($Framework in $FrameworkDefinitions) {
+    $ResolvedFrameworks = @()
 
-        $Result = Install-FrameworkPackage `
-            -Definition $Framework `
-            -AMD64Folder $AMD64Folder `
-            -X86Folder $X86Folder
+    foreach ($Definition in $FrameworkDefinitions) {
 
-        if ($Result -eq "Added") {
-            $FrameworkAdded++
+        if ($Definition.Folder -eq "amd64fre") {
+            $Folder = $AMD64Folder
         }
-        elseif ($Result -eq "Skipped") {
-            $FrameworkSkipped++
+        elseif ($Definition.Folder -eq "x86fre") {
+            $Folder = $X86Folder
+        }
+        else {
+            throw "Unknown source folder: $($Definition.Folder)"
+        }
+
+        $PackagePath =
+            Find-SinglePackageFile `
+                -Folder $Folder `
+                -IncludeRegex $Definition.IncludeRegex `
+                -ExcludeRegex $Definition.ExcludeRegex
+
+        $ResolvedFrameworks +=
+            [PSCustomObject]@{
+                DisplayName  = $Definition.DisplayName
+                Architecture = $Definition.Architecture
+                PackagePath  = $PackagePath
+            }
+
+        Write-Host "[PASS] $($Definition.DisplayName) [$($Definition.Architecture)]"
+    }
+
+    Write-Host ""
+    Write-Host "Framework source packages resolved:"
+    Write-Host "  $($ResolvedFrameworks.Count) / 18"
+
+    if ($ResolvedFrameworks.Count -ne 18) {
+        throw "Framework preflight count is not 18."
+    }
+
+
+    # ========================================================
+    # 10. Resolve ALL Main App packages and licenses
+    #     BEFORE making any system changes
+    # ========================================================
+
+    Write-Section "Preflight 5 - Main App Packages and Licenses"
+
+    $ResolvedApps = @()
+
+    foreach ($Definition in $AppDefinitions) {
+
+        $PackagePath =
+            Find-SinglePackageFile `
+                -Folder $AMD64Folder `
+                -IncludeRegex $Definition.PackageRegex
+
+        $LicensePath =
+            Find-SingleLicenseFile `
+                -Folder $AMD64Folder `
+                -DisplayName $Definition.DisplayName
+
+        # Verify well-formed XML without resolving external entities or validating rights.
+        $XmlSettings = New-Object System.Xml.XmlReaderSettings
+        $XmlSettings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+        $XmlSettings.XmlResolver = $null
+        $Reader = [System.Xml.XmlReader]::Create($LicensePath, $XmlSettings)
+        try { while ($Reader.Read()) {} } finally { $Reader.Dispose() }
+
+        $ResolvedApps +=
+            [PSCustomObject]@{
+                DisplayName     = $Definition.DisplayName
+                ExpectedVersion = $Definition.ExpectedVersion
+                PackagePath     = $PackagePath
+                LicensePath     = $LicensePath
+            }
+
+        Write-Host "[PASS] $($Definition.DisplayName)"
+    }
+
+    Write-Host ""
+    Write-Host "Main App packages resolved:"
+    Write-Host "  $($ResolvedApps.Count) / 14"
+
+    if ($ResolvedApps.Count -ne 14) {
+        throw "Main App preflight count is not 14."
+    }
+
+
+    # ========================================================
+    # 11. Preflight summary
+    # ========================================================
+
+    Write-Section "Preflight Summary"
+
+    $ExistingFrameworkCount = 0
+
+    foreach ($Framework in $ResolvedFrameworks) {
+
+        $Existing = @(
+            $InitialProvisioned |
+            Where-Object {
+
+                $_.DisplayName -eq $Framework.DisplayName -and
+                (Convert-AppxArchitecture $_.Architecture) -eq
+                    $Framework.Architecture
+            }
+        )
+
+        if ($Existing.Count -gt 0) {
+            $ExistingFrameworkCount++
         }
     }
 
-    # ========================================================
-    # 9. Provision main apps
-    # ========================================================
+    $ExistingAppCount = 0
 
-    Write-Section "Step 2 - Main Inbox Apps"
+    foreach ($App in $ResolvedApps) {
 
-    foreach ($App in $AppDefinitions) {
-
-        $Result = Install-MainApp `
-            -Definition $App `
-            -AMD64Folder $AMD64Folder
-
-        if ($Result -eq "Added") {
-            $AppAdded++
-        }
-        elseif ($Result -eq "Skipped") {
-            $AppSkipped++
-        }
-    }
-
-    # ========================================================
-    # 10. Final basic verification
-    # ========================================================
-
-    Write-Section "Step 3 - Provisioning Summary"
-
-    $FinalProvisioned = @(
-        Get-AppxProvisionedPackage -Online
-    )
-
-    Write-Host "Framework definitions : $($FrameworkDefinitions.Count)"
-    Write-Host "  Added               : $FrameworkAdded"
-    Write-Host "  Already present     : $FrameworkSkipped"
-    Write-Host ""
-
-    Write-Host "Main App definitions  : $($AppDefinitions.Count)"
-    Write-Host "  Added               : $AppAdded"
-    Write-Host "  Already present     : $AppSkipped"
-    Write-Host ""
-
-    # --------------------------------------------------------
-    # Confirm expected main apps exist
-    # --------------------------------------------------------
-
-    $MissingApps = @()
-
-    foreach ($App in $AppDefinitions) {
-
-        $Found = @(
-            $FinalProvisioned |
+        $Existing = @(
+            $InitialProvisioned |
             Where-Object {
                 $_.DisplayName -eq $App.DisplayName
             }
         )
 
-        if ($Found.Count -eq 0) {
-            $MissingApps += $App.DisplayName
+        if ($Existing.Count -gt 0) {
+            $ExistingAppCount++
         }
     }
 
-    # --------------------------------------------------------
-    # Confirm framework combinations exist
-    # --------------------------------------------------------
+    Write-Host "Operating system:"
+    Write-Host "  x64                         : PASS"
+    Write-Host "  Build family                : $CurrentBuild"
+    Write-Host ""
 
-    $MissingFrameworks = @()
+    Write-Host "Source:"
+    Write-Host "  amd64fre                    : PASS"
+    Write-Host "  x86fre                      : PASS"
+    Write-Host ""
 
-    foreach ($Framework in $FrameworkDefinitions) {
+    Write-Host "Framework packages:"
+    Write-Host "  Source packages found       : $($ResolvedFrameworks.Count) / 18"
+    Write-Host "  Already provisioned        : $ExistingFrameworkCount / 18"
+    Write-Host ""
 
-        $Found = @(
+    Write-Host "Main Apps:"
+    Write-Host "  Packages + licenses found   : $($ResolvedApps.Count) / 14"
+    Write-Host "  Already provisioned        : $ExistingAppCount / 14"
+    Write-Host ""
+
+    Write-Host "============================================================"
+    Write-Host " PRE-FLIGHT PASSED"
+    Write-Host "============================================================"
+    Write-Host ""
+
+    Write-Host "All required package and license files were resolved"
+    Write-Host "before any provisioning operation was started."
+
+
+    # ========================================================
+    # 12. Stop here when -PreflightOnly is used
+    # ========================================================
+
+    if ($PreflightOnly) {
+
+        Write-Host ""
+        Write-Host "[PASS] Preflight-only validation completed."
+        Write-Host ""
+        Write-Host "No Appx packages were installed, removed, or modified."
+        Write-Host ""
+        Write-Host "To perform provisioning, run the script again"
+        Write-Host "with -Apply -AcknowledgeReferenceImage."
+
+        $ExitCode = 0
+    }
+    else {
+
+        if (-not $Apply -or -not $AcknowledgeReferenceImage) { throw "Provisioning not authorized." }
+        # ====================================================
+        # 13. Provision Frameworks
+        # ====================================================
+
+        Write-Section "Provisioning 1 - Frameworks / Dependencies"
+
+        $FrameworkAdded = 0
+        $FrameworkSkipped = 0
+
+        foreach ($Framework in $ResolvedFrameworks) {
+
+            $Existing = @(
+                Get-ProvisionedMatch `
+                    -DisplayName $Framework.DisplayName `
+                    -Architecture $Framework.Architecture
+            )
+
+            if ($Existing.Count -gt 0) {
+
+                $DetectedVersions = @(
+                    $Existing |
+                    ForEach-Object {
+                        $_.Version.ToString()
+                    } |
+                    Sort-Object -Unique
+                )
+
+                Write-Host "[SKIP] $($Framework.DisplayName) [$($Framework.Architecture)]"
+                Write-Host "       Existing version(s): $($DetectedVersions -join ', ')"
+                Write-Host ""
+
+                $FrameworkSkipped++
+                continue
+            }
+
+            Write-Host "[ADD ] $($Framework.DisplayName) [$($Framework.Architecture)]"
+            Write-Host "       $($Framework.PackagePath)"
+
+            Add-AppxProvisionedPackage `
+                -Online `
+                -PackagePath $Framework.PackagePath `
+                -SkipLicense `
+                -ErrorAction Stop |
+            Out-Null
+
+            $Verify = @(
+                Get-ProvisionedMatch `
+                    -DisplayName $Framework.DisplayName `
+                    -Architecture $Framework.Architecture
+            )
+
+            if ($Verify.Count -eq 0) {
+
+                throw "Framework provisioning verification failed: $($Framework.DisplayName) [$($Framework.Architecture)]"
+            }
+
+            Write-Host "[ OK ] Provisioned successfully."
+            Write-Host ""
+
+            $FrameworkAdded++
+        }
+
+
+        # ====================================================
+        # 14. Provision Main Apps
+        # ====================================================
+
+        Write-Section "Provisioning 2 - Main Inbox Apps"
+
+        $AppAdded = 0
+        $AppSkipped = 0
+
+        foreach ($App in $ResolvedApps) {
+
+            $Existing = @(
+                Get-ProvisionedMatch `
+                    -DisplayName $App.DisplayName
+            )
+
+            if ($Existing.Count -gt 0) {
+
+                $DetectedVersions = @(
+                    $Existing |
+                    ForEach-Object {
+                        $_.Version.ToString()
+                    } |
+                    Sort-Object -Unique
+                )
+
+                Write-Host "[SKIP] $($App.DisplayName)"
+                Write-Host "       Existing version(s): $($DetectedVersions -join ', ')"
+
+                if ($App.ExpectedVersion -notin $DetectedVersions) {
+
+                    Write-Host "       Reference version : $($App.ExpectedVersion)"
+                    Write-Host "       Existing package is NOT removed or downgraded."
+                }
+
+                Write-Host ""
+
+                $AppSkipped++
+                continue
+            }
+
+            Write-Host "[ADD ] $($App.DisplayName)"
+            Write-Host "       Package : $($App.PackagePath)"
+            Write-Host "       License : $($App.LicensePath)"
+
+            Add-AppxProvisionedPackage `
+                -Online `
+                -PackagePath $App.PackagePath `
+                -LicensePath $App.LicensePath `
+                -ErrorAction Stop |
+            Out-Null
+
+            $Verify = @(
+                Get-ProvisionedMatch `
+                    -DisplayName $App.DisplayName
+            )
+
+            if ($Verify.Count -eq 0) {
+
+                throw "Main App provisioning verification failed: $($App.DisplayName)"
+            }
+
+            $DetectedVersions = @(
+                $Verify |
+                ForEach-Object {
+                    $_.Version.ToString()
+                } |
+                Sort-Object -Unique
+            )
+
+            Write-Host "[ OK ] Provisioned successfully."
+            Write-Host "       Detected version(s): $($DetectedVersions -join ', ')"
+
+            if ($App.ExpectedVersion -notin $DetectedVersions) {
+
+                Write-Host "[INFO] Version differs from project reference."
+                Write-Host "       Reference : $($App.ExpectedVersion)"
+                Write-Host "       Detected  : $($DetectedVersions -join ', ')"
+            }
+
+            Write-Host ""
+
+            $AppAdded++
+        }
+
+
+        # ====================================================
+        # 15. Final Provisioned-package validation
+        # ====================================================
+
+        Write-Section "Verification 1 - Required Packages"
+
+        $FinalProvisioned =
+            Get-CurrentProvisionedPackages
+
+        $MissingFrameworks = @()
+
+        foreach ($Framework in $ResolvedFrameworks) {
+
+            $Found = @(
+                $FinalProvisioned |
+                Where-Object {
+
+                    $_.DisplayName -eq $Framework.DisplayName -and
+                    (Convert-AppxArchitecture $_.Architecture) -eq
+                        $Framework.Architecture
+                }
+            )
+
+            if ($Found.Count -eq 0) {
+
+                $MissingFrameworks +=
+                    "$($Framework.DisplayName) [$($Framework.Architecture)]"
+            }
+        }
+
+        $MissingApps = @()
+
+        foreach ($App in $ResolvedApps) {
+
+            $Found = @(
+                $FinalProvisioned |
+                Where-Object {
+                    $_.DisplayName -eq $App.DisplayName
+                }
+            )
+
+            if ($Found.Count -eq 0) {
+                $MissingApps += $App.DisplayName
+            }
+        }
+
+        Write-Host "Framework combinations:"
+        Write-Host "  Expected : 18"
+        Write-Host "  Missing  : $($MissingFrameworks.Count)"
+        Write-Host ""
+
+        Write-Host "Main Apps:"
+        Write-Host "  Expected : 14"
+        Write-Host "  Missing  : $($MissingApps.Count)"
+        Write-Host ""
+
+        if ($MissingFrameworks.Count -gt 0) {
+
+            Write-Host "[FAIL] Missing Framework combinations:"
+            Write-Host ""
+
+            foreach ($Missing in $MissingFrameworks) {
+                Write-Host "       $Missing"
+            }
+
+            throw "Framework post-provisioning verification failed."
+        }
+
+        if ($MissingApps.Count -gt 0) {
+
+            Write-Host "[FAIL] Missing Main Apps:"
+            Write-Host ""
+
+            foreach ($Missing in $MissingApps) {
+                Write-Host "       $Missing"
+            }
+
+            throw "Main App post-provisioning verification failed."
+        }
+
+        Write-Host "[PASS] All 18 Framework combinations are present."
+        Write-Host "[PASS] All 14 Main Inbox Apps are present."
+
+
+        # ====================================================
+        # 16. Installed Store Apps not provisioned
+        # ====================================================
+
+        Write-Section "Verification 2 - Installed Store Apps Not Provisioned"
+
+        $ProvisionedNames = @(
+            $FinalProvisioned |
+            Select-Object `
+                -ExpandProperty DisplayName `
+                -Unique
+        )
+
+        try {
+
+            $AllUserPackages = @(
+                Get-AppxPackage `
+                    -AllUsers `
+                    -ErrorAction Stop
+            )
+
+            $Remaining = @(
+                $AllUserPackages |
+                Where-Object {
+
+                    $_.SignatureKind -eq "Store" -and
+                    -not $_.NonRemovable -and
+                    $_.Name -notin $ProvisionedNames
+                }
+            )
+        }
+        catch {
+
+            throw @"
+Unable to complete the Installed-vs-Provisioned Appx comparison.
+
+The provisioning result cannot be considered validated.
+
+Original error:
+$($_.Exception.Message)
+"@
+        }
+
+        if ($Remaining.Count -gt 0) {
+
+            Write-Host "[FAIL] Installed Store Apps exist that are"
+            Write-Host "       not provisioned into the image."
+            Write-Host ""
+
+            $Remaining |
+                Select-Object `
+                    Name,
+                    Version,
+                    Architecture,
+                    IsFramework,
+                    PackageFullName |
+                Format-Table -AutoSize
+
+            Write-Host ""
+            Write-Host "Remaining count = $($Remaining.Count)"
+
+            throw "Remaining Store App count is not zero."
+        }
+
+        Write-Host "[PASS] Remaining Store App count = 0"
+
+
+        # ====================================================
+        # 17. HEVC information
+        # ====================================================
+
+        Write-Section "HEVC"
+
+        $HEVC = @(
             $FinalProvisioned |
             Where-Object {
-
-                $_.DisplayName -eq $Framework.DisplayName -and
-                (Normalize-Architecture $_.Architecture) -eq
-                    $Framework.Architecture
+                $_.DisplayName -match "(?i)HEVC"
             }
         )
 
-        if ($Found.Count -eq 0) {
+        if ($HEVC.Count -eq 0) {
 
-            $MissingFrameworks +=
-                "$($Framework.DisplayName) [$($Framework.Architecture)]"
+            Write-Host "[INFO] HEVC is not provisioned."
+            Write-Host ""
+            Write-Host "This matches the project reference package set."
         }
-    }
+        else {
 
-    Write-Host "Main Apps:"
-    Write-Host "  Expected : 14"
-    Write-Host "  Missing  : $($MissingApps.Count)"
-    Write-Host ""
+            Write-Host "[INFO] HEVC package detected:"
+            Write-Host ""
 
-    Write-Host "Framework combinations:"
-    Write-Host "  Expected : 18"
-    Write-Host "  Missing  : $($MissingFrameworks.Count)"
-    Write-Host ""
-
-    if ($MissingApps.Count -gt 0) {
-
-        Write-Host "[ERROR] Missing main Apps:"
-        foreach ($Name in $MissingApps) {
-            Write-Host "  $Name"
+            $HEVC |
+                Select-Object `
+                    DisplayName,
+                    Version,
+                    Architecture,
+                    PackageName |
+                Format-Table -AutoSize
         }
 
-        throw "Main Inbox App verification failed."
-    }
 
-    if ($MissingFrameworks.Count -gt 0) {
+        # ====================================================
+        # 18. Final summary
+        # ====================================================
 
-        Write-Host "[ERROR] Missing framework combinations:"
-        foreach ($Name in $MissingFrameworks) {
-            Write-Host "  $Name"
-        }
+        Write-Section "Provisioning Summary"
 
-        throw "Framework verification failed."
-    }
-
-    # ========================================================
-    # 11. Installed-but-not-provisioned check
-    # ========================================================
-
-    Write-Section "Step 4 - Installed Store Apps Not Provisioned"
-
-    $ProvisionedNames = @(
-        $FinalProvisioned |
-        Select-Object -ExpandProperty DisplayName -Unique
-    )
-
-    $Remaining = @(
-        Get-AppxPackage -AllUsers |
-        Where-Object {
-            $_.SignatureKind -eq "Store" -and
-            -not $_.NonRemovable -and
-            $_.Name -notin $ProvisionedNames
-        }
-    )
-
-    if ($Remaining.Count -eq 0) {
-
-        Write-Host "[PASS] Remaining count = 0"
-    }
-    else {
-
-        Write-Host "[WARNING] Installed Store Apps exist that are"
-        Write-Host "          not provisioned for the image."
+        Write-Host "Frameworks:"
+        Write-Host "  Expected        : 18"
+        Write-Host "  Added           : $FrameworkAdded"
+        Write-Host "  Already present : $FrameworkSkipped"
+        Write-Host "  Missing         : 0"
         Write-Host ""
 
-        $Remaining |
-            Select-Object `
-                Name,
-                Version,
-                Architecture,
-                IsFramework,
-                PackageFullName |
-            Format-Table -AutoSize
-
-        Write-Host ""
-        Write-Host "Remaining count = $($Remaining.Count)"
-    }
-
-    # ========================================================
-    # 12. HEVC information
-    # ========================================================
-
-    Write-Section "HEVC"
-
-    $HEVC = @(
-        $FinalProvisioned |
-        Where-Object {
-            $_.DisplayName -match "HEVC"
-        }
-    )
-
-    if ($HEVC.Count -eq 0) {
-
-        Write-Host "[INFO] HEVC is not provisioned."
-        Write-Host "       This matches the project reference package set."
-    }
-    else {
-
-        Write-Host "[INFO] HEVC package detected:"
+        Write-Host "Main Apps:"
+        Write-Host "  Expected        : 14"
+        Write-Host "  Added           : $AppAdded"
+        Write-Host "  Already present : $AppSkipped"
+        Write-Host "  Missing         : 0"
         Write-Host ""
 
-        $HEVC |
-            Select-Object `
-                DisplayName,
-                Version,
-                Architecture,
-                PackageName |
-            Format-Table -AutoSize
-    }
-
-    # ========================================================
-    # 13. Final result
-    # ========================================================
-
-    Write-Section "Final Result"
-
-    Write-Host "[PASS] All required Framework combinations are present."
-    Write-Host "[PASS] All required Main Inbox Apps are present."
-    Write-Host ""
-
-    if ($Remaining.Count -eq 0) {
-
-        Write-Host "[PASS] Remaining Store App count = 0"
+        Write-Host "Installed Store Apps not provisioned:"
+        Write-Host "  Remaining count : 0"
         Write-Host ""
-        Write-Host "Reference-image Appx provisioning is ready"
-        Write-Host "for final verification and Sysprep."
-    }
-    else {
 
-        Write-Host "[WARNING] Provisioning completed, but the system"
-        Write-Host "          still contains installed Store Apps that"
-        Write-Host "          are not provisioned."
+        Write-Host "============================================================"
+        Write-Host " PASS"
+        Write-Host "============================================================"
         Write-Host ""
-        Write-Host "Investigate these packages before final Sysprep."
-    }
 
-    Write-Host ""
-    Write-Host "Recommended final verification:"
-    Write-Host ""
-    Write-Host "  .\Verify-InboxApps.ps1"
-    Write-Host ""
+        Write-Host "[PASS] All required Frameworks are provisioned."
+        Write-Host "[PASS] All required Main Inbox Apps are provisioned."
+        Write-Host "[PASS] Remaining Store App count = 0."
+        Write-Host ""
+        Write-Host "The Appx provisioning state is ready for"
+        Write-Host "independent verification with:"
+        Write-Host ""
+        Write-Host "    .\Verify-InboxApps.ps1"
+        Write-Host ""
+        Write-Host "Run final Sysprep only after verification succeeds."
+
+        $ExitCode = 0
+    }
 }
 catch {
 
     Write-Host ""
     Write-Host "============================================================"
-    Write-Host " PROVISIONING FAILED"
+    Write-Host " FAILED"
     Write-Host "============================================================"
     Write-Host ""
 
     Write-Host $_.Exception.Message
     Write-Host ""
 
-    Write-Host "No automatic package removal or rollback was performed."
-    Write-Host ""
-    Write-Host "Correct the reported problem and run the script again."
-    Write-Host "Already provisioned packages will be skipped."
+    if ($PreflightOnly) {
 
-    throw
+        Write-Host "Preflight failed."
+        Write-Host ""
+        Write-Host "No package provisioning was intentionally started."
+    }
+    else {
+
+        Write-Host "Provisioning or validation failed."
+        Write-Host ""
+        Write-Host "No automatic Appx removal or rollback was performed."
+        Write-Host ""
+        Write-Host "Correct the reported problem and run the script again."
+        Write-Host ""
+        Write-Host "Packages already provisioned successfully will be"
+        Write-Host "detected and skipped on the next run."
+    }
+
+    $ExitCode = 1
 }
 finally {
 
     if ($TranscriptStarted) {
 
         try {
-            Stop-Transcript | Out-Null
+
+            Write-Host ""
+            Write-Host "Transcript:"
+            Write-Host "  $LogPath"
+
+            Stop-Transcript |
+                Out-Null
         }
         catch {
-            # Do not mask the original provisioning result.
+            # Never hide the original provisioning result
+            # because transcript shutdown failed.
         }
     }
 }
+
+exit $ExitCode
