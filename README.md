@@ -759,6 +759,9 @@ Detailed documentation：
 - [Microsoft Inbox Apps](docs/INBOX-APPS.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Release Audit / 三個版本的附件與發佈日期核對](docs/RELEASE_AUDIT_zh-TW.md)
+- [Maintenance Checklist / 維護檢查清單](docs/MAINTENANCE_CHECKLIST_zh-TW.md)
+
+維護候選分支的 [PowerShell 自動檢查](https://github.com/hom-line/Windows-10-IoT-Enterprise-LTSC-2021-22H2-zh-TW-Custom/actions/workflows/powershell-checks.yml) 僅涵蓋語法與非部署測試；不能取代 Reference VM 的完整驗收。
 
 ### 🔗 Related Project / 相關專案
 
