@@ -598,7 +598,7 @@ Post-provisioning validation
 - Post-install verification
 - Transcript logging
 
-Preflight：
+Preflight（預設模式；不安裝或移除 Appx；指定 LogPath 時仍會寫入紀錄）：
 
 ```powershell
 powershell.exe -NoProfile -File .\scripts\Provision-InboxApps.ps1 `
@@ -606,11 +606,12 @@ powershell.exe -NoProfile -File .\scripts\Provision-InboxApps.ps1 `
     -PreflightOnly
 ```
 
-Provision：
+Provision（僅限已確認的 Reference VM，且須明確指定兩個授權參數）：
 
 ```powershell
 powershell.exe -NoProfile -File .\scripts\Provision-InboxApps.ps1 `
     -SourceRoot "G:\" `
+    -Apply -AcknowledgeReferenceImage `
     -LogPath "D:\Logs\InboxApps_Provision.log"
 ```
 
