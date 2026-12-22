@@ -49,7 +49,7 @@ function Test-ReferenceEdition {
 
 function Get-ActivationSummary {
     param([int[]]$Statuses)
-    if (-not $Statuses -or $Statuses.Count -eq 0) { return 'UNKNOWN' }
+    if ($null -eq $Statuses -or $Statuses.Count -eq 0) { return 'UNKNOWN' }
     $unique = @($Statuses | Sort-Object -Unique)
     if ($unique.Count -ne 1) { return 'AMBIGUOUS' }
     if ($unique[0] -eq 1) { return 'LICENSED' }
