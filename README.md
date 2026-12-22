@@ -6,6 +6,19 @@ Custom Windows 10 IoT Enterprise LTSC 2021 reference-image and deployment projec
 
 本專案提供 Windows 10 IoT Enterprise LTSC 2021 的自訂 Reference Image、zh-TW 語言整合、Inbox Apps Provisioning、Sysprep / WIM Capture、部署工具與相關技術文件。
 
+
+## Start with the original deployment tools / 從原創部署工具開始
+
+Use licensed Windows installation media and lawfully obtained packages in a disposable reference VM. These scripts and documents are independent technical work, not a Microsoft operating system distribution or activation service. / 請使用合法授權的 Windows 媒體與套件，在可還原的參考 VM 測試；本專案原創腳本與文件並非 Microsoft 官方發行或啟用服務。
+
+- **Inspect / 盤點：** `Verify-Windows-Edition.ps1` and `Verify-InboxApps.ps1` are read-only system checks (optional logs may write files).
+- **Preflight / 預檢：** `Provision-InboxApps.ps1` defaults to preflight; actual deployment requires explicit apply authorization.
+- **Scope / 範圍：** 14 selected Inbox Apps and 18 framework/architecture combinations. The 22H2 configuration is custom, not an official LTSC 2021 release.
+
+[Inbox Apps / 套件說明](docs/INBOX-APPS.md) · [Troubleshooting / 排錯](docs/TROUBLESHOOTING.md) · [Edition / 版本與授權](docs/EDITION.md) · [FAQ / 常見問答](docs/FAQ.md) · [Discussions / 交流](https://github.com/hom-line/Windows-10-IoT-Enterprise-LTSC-2021-22H2-zh-TW-Custom/discussions) · [Report a script bug / 腳本問題](https://github.com/hom-line/Windows-10-IoT-Enterprise-LTSC-2021-22H2-zh-TW-Custom/issues/new/choose)
+
+[![PowerShell checks](https://github.com/hom-line/Windows-10-IoT-Enterprise-LTSC-2021-22H2-zh-TW-Custom/actions/workflows/powershell-checks.yml/badge.svg)](https://github.com/hom-line/Windows-10-IoT-Enterprise-LTSC-2021-22H2-zh-TW-Custom/actions/workflows/powershell-checks.yml) — Non-deployment tests only; not a substitute for VM acceptance. / 此 CI 不代表完整部署驗收。
+
 ---
 
 ## ⚠️ Important Notice / 重要說明
